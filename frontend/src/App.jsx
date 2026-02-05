@@ -13,7 +13,9 @@ export default function App() {
     const [currentRequest, setCurrentRequest] = useState(null)
     const [currentProgress, setCurrentProgress] = useState(null)
     const [uiState, setUiState] = useState(UI_STATE.IDLE)
+    const [isActionCompleted, setIsActionCompleted] = useState(false) // Track xem đã xác nhận/hủy chưa
     const messagesEndRef = useRef(null)
+    const inputRef = useRef(null)
 
     useEffect(() => {
         fetch(`${API_BASE}/reference/leave-types`).then(r => r.json()).then(setLeaveTypes).catch(() => { })
@@ -29,6 +31,17 @@ export default function App() {
     useEffect(() => {
         scrollToBottom()
     }, [messages])
+
+    // Focus vào input sau khi loading xong
+    useEffect(() => {
+        if (!isLoading && inputRef.current) {
+            // Delay một chút để đảm bảo UI đã render xong
+            setTimeout(() => {
+                inputRef.current?.focus()
+            }, 100)
+        }
+    }, [isLoading])
+
 
     const scrollToBottom = () => {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })
@@ -77,25 +90,28 @@ export default function App() {
         }
     }
 
-    const sendMessage = async () => {
-        if (!inputMessage.trim() || isLoading) return
+    const sendMessage = async (messageText = null) => {
+        const messageToSend = messageText || inputMessage
+        if (!messageToSend.trim() || isLoading) return
 
         const userMessage = {
             id: Date.now(),
             type: MESSAGE_TYPES.USER,
-            content: inputMessage,
+            content: messageToSend,
             timestamp: new Date()
         }
 
         setMessages(prev => [...prev, userMessage])
-        setInputMessage('')
+        if (!messageText) {
+            setInputMessage('')
+        }
         setIsLoading(true)
 
         try {
             const res = await fetch(`${API_BASE}/intake/leave`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message: inputMessage, session_id: sessionId || null })
+                body: JSON.stringify({ message: messageToSend, session_id: sessionId || null })
             })
             const data = await res.json()
 
@@ -124,17 +140,46 @@ export default function App() {
                     setCurrentRequest(null)
                     setCurrentProgress(null)
                     setUiState(UI_STATE.CANCELLED)
+                    setIsActionCompleted(true) // Disable nút sau khi hủy
                     assistantMessage = `🔄 ${data.message || DEFAULT_MESSAGES.CANCELLED}`
+                    // Xóa session cũ trước khi cập nhật session_id mới
+                    const oldSessionId = sessionId
+                    if (oldSessionId) {
+                        // Xóa session cũ (không cần await vì không quan trọng)
+                        fetch(`${API_BASE}/intake/clear-session`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ session_id: oldSessionId })
+                        }).catch(() => { }) // Ignore errors
+                    }
                     // Cập nhật session_id mới nếu có
                     if (data.session_id) {
                         setSessionId(data.session_id)
+                    } else {
+                        setSessionId('') // Reset session nếu không có session_id mới
                     }
+                    break
+
+                case API_STATUS.AUTO_CONFIRM:
+                    // User đã xác nhận bằng text prompt -> tự động xử lý
+                    setCurrentRequest(data)
+                    setCurrentProgress(null)
+                    setUiState(UI_STATE.READY)
+                    setIsActionCompleted(true) // Disable nút ngay lập tức
+                    assistantMessage = "Đang xử lý xác nhận..."
+                    // Tự động gọi handleConfirmRequest sau khi message được thêm
+                    setTimeout(() => {
+                        if (data && data.data) {
+                            handleConfirmRequest(data, true)
+                        }
+                    }, 100)
                     break
 
                 case API_STATUS.READY:
                     setCurrentRequest(data)
                     setCurrentProgress(null)
                     setUiState(UI_STATE.READY)
+                    setIsActionCompleted(false) // Reset khi có request mới
 
                     // Tạo message hiển thị chi tiết yêu cầu
                     let detailsMessage = "✅ Thông tin yêu cầu nghỉ phép:\n\n"
@@ -158,6 +203,7 @@ export default function App() {
                     setCurrentRequest(null)
                     setCurrentProgress(data.progress)
                     setUiState(UI_STATE.COLLECTING)
+                    setIsActionCompleted(false) // Reset khi có request mới
                     const nextQuestion = data.next_question || 'Vui lòng cung cấp thêm thông tin.'
                     assistantMessage = `❓ ${nextQuestion}`
                     showProgress = true
@@ -190,21 +236,44 @@ export default function App() {
         }
     }
 
-    const confirmRequest = async () => {
-        if (!currentRequest) return
+    const clearSession = async () => {
+        if (!sessionId) return
+
+        try {
+            await fetch(`${API_BASE}/intake/clear-session`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ session_id: sessionId })
+            })
+            // Tạo session mới
+            setSessionId('')
+        } catch (error) {
+            console.error('Error clearing session:', error)
+        }
+    }
+
+    const handleConfirmRequest = async (requestData, skipCheck = false) => {
+        if (!requestData || (!skipCheck && isActionCompleted)) return
 
         setIsLoading(true)
+        setIsActionCompleted(true) // Disable nút ngay lập tức
+
+        // Lưu sessionId trước khi xác nhận để xóa sau
+        const sessionIdToClear = requestData.session_id || sessionId
+
         try {
+            // Bước 1: Gọi API confirm/leave để tạo phiếu yêu cầu nghỉ
             const res = await fetch(`${API_BASE}/confirm/leave`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    data: currentRequest.data,
+                    data: requestData.data,
                     additional_requests: []
                 })
             })
             const data = await res.json()
 
+            // Bước 2: Hiển thị thông báo thành công
             setMessages(prev => [...prev, {
                 id: Date.now(),
                 type: 'assistant',
@@ -214,7 +283,24 @@ export default function App() {
 
             setCurrentRequest(null)
             setCurrentProgress(null)
+
+            // Bước 3: Xóa session sau khi xác nhận thành công
+            if (sessionIdToClear) {
+                try {
+                    await fetch(`${API_BASE}/intake/clear-session`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ session_id: sessionIdToClear })
+                    })
+                    // Reset sessionId để bắt đầu session mới
+                    setSessionId('')
+                } catch (clearError) {
+                    console.error('Error clearing session:', clearError)
+                    // Vẫn tiếp tục dù có lỗi xóa session
+                }
+            }
         } catch (error) {
+            setIsActionCompleted(false) // Cho phép thử lại nếu có lỗi
             setMessages(prev => [...prev, {
                 id: Date.now(),
                 type: 'assistant',
@@ -224,6 +310,11 @@ export default function App() {
         } finally {
             setIsLoading(false)
         }
+    }
+
+    const confirmRequest = async () => {
+        if (!currentRequest || isActionCompleted) return
+        await handleConfirmRequest(currentRequest)
     }
 
     const handleKeyPress = (e) => {
@@ -295,6 +386,30 @@ export default function App() {
                                                 </div>
                                             )}
 
+                                            {/* Confirm Request Buttons */}
+                                            {message.data?.status === API_STATUS.READY && (
+                                                <div className="mt-3 flex space-x-2">
+                                                    <button
+                                                        onClick={confirmRequest}
+                                                        disabled={isLoading || isActionCompleted}
+                                                        className="px-4 py-2 bg-green-500 text-white rounded text-sm hover:bg-green-600 disabled:opacity-50 font-medium"
+                                                    >
+                                                        {isLoading ? 'Đang xử lý...' : isActionCompleted ? 'Đã xác nhận' : 'Xác nhận'}
+                                                    </button>
+                                                    <button
+                                                        onClick={async () => {
+                                                            if (isActionCompleted) return
+                                                            setIsActionCompleted(true)
+                                                            await sendMessage('không')
+                                                        }}
+                                                        disabled={isLoading || isActionCompleted}
+                                                        className="px-4 py-2 bg-red-500 text-white rounded text-sm hover:bg-red-600 disabled:opacity-50 font-medium"
+                                                    >
+                                                        {isActionCompleted ? 'Đã hủy' : 'Hủy'}
+                                                    </button>
+                                                </div>
+                                            )}
+
                                             {/* Progress Bar */}
                                             {message.showProgress && message.data?.progress && (
                                                 <div className="mt-3">
@@ -348,6 +463,7 @@ export default function App() {
                     <div className="border-t bg-white p-4">
                         <div className="flex space-x-3">
                             <textarea
+                                ref={inputRef}
                                 value={inputMessage}
                                 onChange={(e) => setInputMessage(e.target.value)}
                                 onKeyPress={handleKeyPress}

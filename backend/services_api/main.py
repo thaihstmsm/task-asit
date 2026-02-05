@@ -38,7 +38,7 @@ class IntakeMessage(BaseModel):
 
 
 class IntakeResponse(BaseModel):
-    status: Literal["need_more_info", "ready", "error", "cancelled", "pending_cancel"]
+    status: Literal["need_more_info", "ready", "error", "cancelled", "pending_cancel", "auto_confirm"]
     data: Optional[dict] = None
     missing_fields: Optional[list[str]] = None
     session_id: Optional[str] = None
@@ -73,6 +73,20 @@ def confirm_cancel(payload: dict):
             raise HTTPException(status_code=400, detail="session_id is required")
         
         result = leave_service.confirm_cancel(session_id)
+        return result
+    except Exception as ex:
+        raise HTTPException(status_code=500, detail=str(ex)) from ex
+
+
+@app.post("/intake/clear-session")
+def clear_session(payload: dict):
+    """Xóa session sau khi đã xác nhận hoặc hủy"""
+    try:
+        session_id = payload.get("session_id")
+        if not session_id:
+            raise HTTPException(status_code=400, detail="session_id is required")
+        
+        result = leave_service.clear_session(session_id)
         return result
     except Exception as ex:
         raise HTTPException(status_code=500, detail=str(ex)) from ex

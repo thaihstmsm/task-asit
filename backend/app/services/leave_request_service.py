@@ -301,11 +301,12 @@ class LeaveRequestOrchestrator:
         
         return "Vui lòng cung cấp thêm thông tin về yêu cầu nghỉ phép của bạn."
 
-    def process_message(self, message: str, session_id: Optional[str] = None) -> Dict[str, Any]:
-        """Xử lý tin nhắn từ user và trả về kết quả"""
-        sid = self._ensure_session(session_id)
+    def _check_cancel_request(self, message: str, session_id: str) -> Optional[Dict[str, Any]]:
+        """Kiểm tra yêu cầu hủy/làm lại từ đầu
         
-        # Kiểm tra yêu cầu hủy/làm lại từ đầu
+        Returns:
+            Dict nếu phát hiện yêu cầu hủy, None nếu không phải
+        """
         cancel_keywords = ["hủy", "huy", "cancel", "dừng", "dung", "thôi", "thoi", 
                           "làm lại", "lam lai", "reset", "xóa", "xoa", "delete", "clear"]
         message_lower = message.lower().strip()
@@ -313,20 +314,20 @@ class LeaveRequestOrchestrator:
         for keyword in cancel_keywords:
             if keyword in message_lower:
                 # Kiểm tra nếu đã có dữ liệu trong session
-                if sid in self._sessions and (self._sessions[sid].leave_days or self._sessions[sid].reason):
+                if session_id in self._sessions and (self._sessions[session_id].leave_days or self._sessions[session_id].reason):
                     # Có dữ liệu -> yêu cầu xác nhận hủy
                     return {
                         "status": "pending_cancel",
                         "message": "⚠️ Bạn có chắc chắn muốn hủy yêu cầu hiện tại không? Tất cả thông tin đã nhập sẽ bị mất.",
-                        "session_id": sid,
-                        "current_state": asdict(self._sessions[sid]) if sid in self._sessions else None,
+                        "session_id": session_id,
+                        "current_state": asdict(self._sessions[session_id]) if session_id in self._sessions else None,
                         "missing_fields": [],
                         "confidence": 1.0
                     }
                 else:
                     # Không có dữ liệu -> hủy ngay
-                    if sid in self._sessions:
-                        del self._sessions[sid]
+                    if session_id in self._sessions:
+                        del self._sessions[session_id]
                     
                     # Tạo session_id mới để tránh conflict
                     import uuid
@@ -341,7 +342,84 @@ class LeaveRequestOrchestrator:
                         "confidence": 1.0
                     }
         
+        return None
+
+    def _check_confirmation_response(self, message: str, session_id: str, is_waiting_confirmation: bool) -> Optional[Dict[str, Any]]:
+        """Kiểm tra phản hồi xác nhận/hủy từ người dùng
+        
+        Args:
+            message: Tin nhắn từ người dùng
+            session_id: ID của session
+            is_waiting_confirmation: True nếu đang chờ xác nhận (status ready)
+        
+        Returns:
+            Dict nếu phát hiện phản hồi xác nhận/hủy, None nếu không phải
+        """
+        if not is_waiting_confirmation:
+            return None
+        
+        message_lower = message.lower().strip()
+        
+        # Từ khóa xác nhận
+        confirm_keywords = ["có", "co", "yes", "ok", "đồng ý", "dong y", "xác nhận", "xac nhan", "confirm", "đúng", "dung"]
+        # Từ khóa từ chối
+        reject_keywords = ["không", "khong", "no", "từ chối", "tu choi", "hủy", "huy", "cancel", "không muốn", "khong muon"]
+        
+        # Kiểm tra xác nhận
+        for keyword in confirm_keywords:
+            if keyword in message_lower:
+                # Người dùng xác nhận -> trả về status auto_confirm để frontend tự động xử lý
+                # Không cần trả về thông tin chi tiết vì đã xác nhận rồi
+                if session_id in self._sessions:
+                    state = self._sessions[session_id]
+                    return {
+                        "status": "auto_confirm",
+                        "data": state.to_payload(),
+                        "missing_fields": [],
+                        "session_id": session_id,
+                        "payload": state.to_payload(),
+                        "user_confirmed": True
+                    }
+        
+        # Kiểm tra từ chối
+        for keyword in reject_keywords:
+            if keyword in message_lower:
+                # Người dùng từ chối -> xóa session và bắt đầu lại
+                if session_id in self._sessions:
+                    del self._sessions[session_id]
+                
+                import uuid
+                new_session_id = str(uuid.uuid4())
+                
+                return {
+                    "status": "cancelled",
+                    "message": "Đã hủy yêu cầu. Bạn có thể bắt đầu yêu cầu nghỉ phép mới.",
+                    "session_id": new_session_id,
+                    "current_state": None,
+                    "missing_fields": ["leave_days"],
+                    "confidence": 1.0
+                }
+        
+        return None
+
+    def process_message(self, message: str, session_id: Optional[str] = None) -> Dict[str, Any]:
+        """Xử lý tin nhắn từ user và trả về kết quả"""
+        sid = self._ensure_session(session_id)
+        
+        # Kiểm tra yêu cầu hủy/làm lại từ đầu
+        cancel_result = self._check_cancel_request(message, sid)
+        if cancel_result:
+            return cancel_result
+        
         state = self._sessions[sid]
+        
+        # Kiểm tra nếu đã đủ thông tin và đang chờ xác nhận
+        is_waiting_confirmation = state.is_complete()
+        if is_waiting_confirmation:
+            # Kiểm tra phản hồi xác nhận/hủy
+            confirmation_result = self._check_confirmation_response(message, sid, is_waiting_confirmation)
+            if confirmation_result:
+                return confirmation_result
 
         # Sử dụng Gemini để extract thông tin
         current_state_dict = asdict(state)
@@ -453,7 +531,8 @@ class LeaveRequestOrchestrator:
                     ]) + f"\n"
                     f"• Lý do: {state.reason or 'Không có'}"
                 ),
-                "payload": state.to_payload()
+                "payload": state.to_payload(),
+                "show_confirm_buttons": True  # Flag để frontend hiển thị nút
             }
             print(f"DEBUG: Returning ready response - {response}")
             return response
@@ -487,6 +566,32 @@ class LeaveRequestOrchestrator:
             return {
                 "status": "error",
                 "message": "Session không tồn tại",
+                "session_id": session_id
+            }
+
+    def clear_session(self, session_id: str) -> Dict[str, Any]:
+        """Xóa session sau khi đã xác nhận hoặc hủy"""
+        print(f"DEBUG: clear_session called with session_id: {session_id}")
+        print(f"DEBUG: Current sessions before delete: {list(self._sessions.keys())}")
+        
+        if session_id in self._sessions:
+            del self._sessions[session_id]
+            print(f"DEBUG: Session {session_id} deleted")
+            print(f"DEBUG: Sessions after delete: {list(self._sessions.keys())}")
+            
+            # Tạo session_id mới để tránh conflict
+            import uuid
+            new_session_id = str(uuid.uuid4())
+            
+            return {
+                "status": "success",
+                "message": "Session đã được xóa",
+                "session_id": new_session_id
+            }
+        else:
+            return {
+                "status": "success",
+                "message": "Session không tồn tại hoặc đã được xóa",
                 "session_id": session_id
             }
 

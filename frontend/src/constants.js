@@ -4,7 +4,8 @@ export const API_STATUS = {
     READY: 'ready',
     ERROR: 'error',
     CANCELLED: 'cancelled',
-    PENDING_CANCEL: 'pending_cancel'
+    PENDING_CANCEL: 'pending_cancel',
+    AUTO_CONFIRM: 'auto_confirm'
 }
 
 // UI States

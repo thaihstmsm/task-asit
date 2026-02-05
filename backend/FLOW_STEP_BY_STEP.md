@@ -450,6 +450,8 @@ def required_missing(self) -> List[str]:
 
 #### **8.1. Trường Hợp 1: Còn Thiếu Thông Tin (`need_more_info`)**
 
+**File:** `backend/app/services/leave_request_service.py` (dòng 412-439)
+
 **Code:**
 ```python
 if missing:
@@ -481,8 +483,66 @@ if missing:
             "completion_percentage": round(completed / total_required * 100, 1)
         }
     }
+    print(f"DEBUG: Returning need_more_info response - {response}")
     return response
 ```
+
+**🔗 Link code:** 
+- **Dòng 414**: Tạo câu hỏi tiếp theo - [```414:414:backend/app/services/leave_request_service.py```](backend/app/services/leave_request_service.py#L414)
+- **Dòng 425-439**: Tạo response `need_more_info` - [```425:439:backend/app/services/leave_request_service.py```](backend/app/services/leave_request_service.py#L425-L439)
+
+#### **8.1.1. Tạo Câu Hỏi Tiếp Theo**
+
+**File:** `backend/app/services/leave_request_service.py` (dòng 265-302)
+
+**Method:** `_generate_next_question()`
+
+**Code:**
+```python
+def _generate_next_question(self, missing_fields: List[str], current_state: LeaveRequest) -> str:
+    """Tạo câu hỏi tiếp theo thông minh dựa trên context"""
+    if not missing_fields:
+        return ""
+    
+    questions = []
+    
+    # Kiểm tra leave_days (chưa có ngày nghỉ nào)
+    if "leave_days" in missing_fields:
+        questions.append("Vui lòng cho biết ngày bạn muốn nghỉ (VD: ngày mai, 16 tháng 7, từ ngày 16 đến 18)")
+    
+    # Kiểm tra chi tiết từng ngày
+    for field in missing_fields:
+        if field.startswith("leave_type_code_day_"):
+            day_index = int(field.split("_")[-1])
+            if day_index < len(current_state.leave_days):
+                day = current_state.leave_days[day_index]
+                questions.append(f"Vui lòng cho biết hình thức nghỉ cho ngày {day.date}")
+        
+        elif field.startswith("time_range_day_"):
+            day_index = int(field.split("_")[-1])
+            if day_index < len(current_state.leave_days):
+                day = current_state.leave_days[day_index]
+                questions.append(f"Vui lòng cho biết thời gian bắt đầu và kết thúc cho ngày {day.date}")
+    
+    # Kiểm tra reason
+    if "reason" in missing_fields:
+        questions.append("Vui lòng cho biết lý do nghỉ phép")
+    
+    if questions:
+        return "\n".join(questions)
+    
+    return "Vui lòng cung cấp thêm thông tin về yêu cầu nghỉ phép của bạn."
+```
+
+**🔗 Link code:** [```265:302:backend/app/services/leave_request_service.py```](backend/app/services/leave_request_service.py#L265-L302)
+
+**Logic tạo câu hỏi:**
+1. **Nếu thiếu `leave_days`** → Hỏi về ngày nghỉ
+2. **Nếu thiếu `leave_type_code_day_X`** → Hỏi về hình thức nghỉ cho ngày cụ thể
+3. **Nếu thiếu `time_range_day_X`** → Hỏi về thời gian nghỉ cho ngày cụ thể
+4. **Nếu thiếu `reason`** → Hỏi về lý do nghỉ phép
+
+**Ưu tiên:** Sử dụng câu hỏi từ Gemini (nếu có) → Nếu không có thì tự generate
 
 **Ví dụ response:**
 ```json
